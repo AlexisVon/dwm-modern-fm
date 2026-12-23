@@ -45,8 +45,22 @@ static int is_dwm_st(const char* term) {
     return strcmp(base, "dwm-st") == 0 || strcmp(base, "st") == 0;
 }
 
+static int has_interactive_tty(void) {
+    if (!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO))
+        return 0;
+    pid_t fg = tcgetpgrp(STDIN_FILENO);
+    if (fg < 0 || fg != getpgrp())
+        return 0;
+    if (getenv("DISPLAY")) {
+        const char* tname = ttyname(STDIN_FILENO);
+        if (tname && strncmp(tname, "/dev/tty", 8) == 0 && tname[8] >= '0' && tname[8] <= '9')
+            return 0;
+    }
+    return 1;
+}
+
 void fm_bootstrap_tty(const FmConfig* cfg, int argc, char** argv) {
-    if (isatty(STDIN_FILENO) && isatty(STDOUT_FILENO))
+    if (has_interactive_tty())
         return;
     if (getenv("DWM_MODERN_FM_LAUNCHED"))
         return;
