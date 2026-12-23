@@ -1,0 +1,10 @@
+# Build artifacts
+build/
+*.o
+*.d
+dwm-modern-fm
+
+# Editor / OS
+.DS_Store
+*.swp
+*~

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Files (dwm-modern-fm)
+Comment=Zero-config TUI file manager for dwm-modern
+Exec=dwm-modern-fm %u
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=dwm-modern-fm
