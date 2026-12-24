@@ -174,17 +174,25 @@ static int parse_sgr_mouse(FmEvent* ev) {
             ev->type = FM_EV_MOUSE;
             ev->mx = x - 1;
             ev->my = y - 1;
+            ev->mod = 0;
+            if (btn & 4)
+                ev->mod |= FM_MOD_SHIFT;
+            if (btn & 8)
+                ev->mod |= FM_MOD_ALT;
+            if (btn & 16)
+                ev->mod |= FM_MOD_CTRL;
+            int base = btn & ~(4 | 8 | 16);
             if (ch == 'm')
                 ev->mouse = FM_MOUSE_RELEASE;
-            else if ((btn & 32) != 0)
+            else if ((base & 32) != 0)
                 ev->mouse = FM_MOUSE_MOVE;
-            else if (btn == 0)
+            else if (base == 0)
                 ev->mouse = FM_MOUSE_LEFT_PRESS;
-            else if (btn == 2)
+            else if (base == 2)
                 ev->mouse = FM_MOUSE_RIGHT_PRESS;
-            else if (btn == 64)
+            else if (base == 64)
                 ev->mouse = FM_MOUSE_WHEEL_UP;
-            else if (btn == 65)
+            else if (base == 65)
                 ev->mouse = FM_MOUSE_WHEEL_DOWN;
             else
                 return 0;
@@ -267,21 +275,37 @@ int fm_read_event(FmEvent* ev, int timeout_ms) {
                 return 1;
             }
             if (b2 >= '0' && b2 <= '9') {
-                unsigned char b3 = 0;
-                if (read_byte(&b3, 25) > 0 && b3 == '~') {
-                    ev->type = FM_EV_KEY;
-                    if (b2 == '1' || b2 == '7')
-                        ev->key = FM_KEY_HOME;
-                    else if (b2 == '4' || b2 == '8')
-                        ev->key = FM_KEY_END;
-                    else if (b2 == '5')
-                        ev->key = FM_KEY_PGUP;
-                    else if (b2 == '6')
-                        ev->key = FM_KEY_PGDN;
-                    else
+                char numbuf[8];
+                int nlen = 0;
+                numbuf[nlen++] = (char) b2;
+                unsigned char ch = 0;
+                while (read_byte(&ch, 25) > 0) {
+                    if (ch == '~' && nlen > 0) {
+                        numbuf[nlen] = '\0';
+                        int code = atoi(numbuf);
+                        ev->type = FM_EV_KEY;
+                        if (code == 1 || code == 7)
+                            ev->key = FM_KEY_HOME;
+                        else if (code == 4 || code == 8)
+                            ev->key = FM_KEY_END;
+                        else if (code == 5)
+                            ev->key = FM_KEY_PGUP;
+                        else if (code == 6)
+                            ev->key = FM_KEY_PGDN;
+                        else if (code == 15)
+                            ev->key = FM_KEY_F5;
+                        else
+                            return 0;
+                        return 1;
+                    }
+                    if (ch >= 0x40 && ch <= 0x7E)
                         return 0;
-                    return 1;
+                    if (nlen > 0 && ch >= '0' && ch <= '9' && nlen < (int) sizeof(numbuf) - 1)
+                        numbuf[nlen++] = (char) ch;
+                    else
+                        nlen = -1;
                 }
+                return 0;
             }
         }
         return 0;

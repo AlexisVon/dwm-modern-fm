@@ -14,6 +14,7 @@
 
 #define MAX_CRUMBS 32
 #define MAX_PREVIEW_LINES 128
+#define MENU_WIDTH 18
 
 typedef struct {
     int x0;
@@ -77,6 +78,10 @@ typedef struct {
     struct timespec last_click_ts;
     int last_parent_click_row;
     struct timespec last_parent_click_ts;
+    int dragging_scrollbar;
+    struct timespec last_wheel_ts;
+    int last_wheel_dir;
+    int wheel_streak;
     char status[256];
     FmBuf buf;
     int running;
@@ -85,7 +90,8 @@ typedef struct {
 static const char* MENU_ITEMS[] = {
     "Open",
     "Edit",
-    "Toggle Hidden",
+    "Refresh",
+    "Hidden?",
     "Home",
     "Quit",
 };
@@ -205,6 +211,68 @@ static void reload_dirs(App* app, const char* select_name) {
     update_preview(app);
 }
 
+static void refresh_current(App* app, const char* status_msg) {
+    char old_sel_name[PATH_MAX] = "";
+    int old_rel_row = app->sel - app->scroll;
+    int old_scroll = app->scroll;
+    if (app->cur.count > 0 && app->sel >= 0 && (size_t) app->sel < app->cur.count)
+        snprintf(old_sel_name, sizeof(old_sel_name), "%s", app->cur.items[app->sel].name);
+
+    char old_parent_preview_name[PATH_MAX] = "";
+    if (app->parent_preview_idx >= 0 && (size_t) app->parent_preview_idx < app->parent.count)
+        snprintf(old_parent_preview_name, sizeof(old_parent_preview_name), "%s",
+                 app->parent.items[app->parent_preview_idx].name);
+
+    char old_prev_path[PATH_MAX] = "";
+    int old_prev_scroll = app->prev_scroll;
+    snprintf(old_prev_path, sizeof(old_prev_path), "%s", app->prev_path);
+
+    parent_of(app->cwd, app->parent_dir, sizeof(app->parent_dir));
+    if (strcmp(app->cwd, "/") != 0)
+        fm_dir_load(&app->parent, app->parent_dir, app->show_hidden, NULL);
+    else
+        fm_dir_free(&app->parent);
+
+    fm_dir_load(&app->cur, app->cwd, app->show_hidden, app->filter);
+
+    if (old_sel_name[0]) {
+        int idx = fm_dir_find_index(&app->cur, old_sel_name);
+        if (idx >= 0) {
+            app->sel = idx;
+            app->scroll = idx - old_rel_row;
+        } else if (app->cur.count == 0) {
+            app->sel = 0;
+            app->scroll = 0;
+        } else {
+            if (app->sel >= (int) app->cur.count)
+                app->sel = (int) app->cur.count - 1;
+            if (app->sel < 0)
+                app->sel = 0;
+            app->scroll = old_scroll;
+        }
+    } else {
+        app->sel = 0;
+        app->scroll = 0;
+    }
+
+    if (old_parent_preview_name[0])
+        app->parent_preview_idx = fm_dir_find_index(&app->parent, old_parent_preview_name);
+    else
+        app->parent_preview_idx = -1;
+
+    app->prev_path[0] = '\0';
+    update_preview(app);
+    if (old_prev_path[0] && strcmp(old_prev_path, app->prev_path) == 0)
+        app->prev_scroll = old_prev_scroll;
+
+    if (app->cur.err)
+        snprintf(app->status, sizeof(app->status), "Error: %s", strerror(app->cur.err));
+    else if (status_msg && status_msg[0])
+        snprintf(app->status, sizeof(app->status), "%s", status_msg);
+    else
+        app->status[0] = '\0';
+}
+
 static void chdir_to(App* app, const char* target, const char* select_name) {
     char resolved[PATH_MAX];
     if (!realpath(target, resolved)) {
@@ -213,6 +281,7 @@ static void chdir_to(App* app, const char* target, const char* select_name) {
     }
     snprintf(app->cwd, sizeof(app->cwd), "%s", resolved);
     app->parent_preview_idx = -1;
+    app->dragging_scrollbar = 0;
     app->filter[0] = '\0';
     app->filtering = 0;
     app->sel = 0;
@@ -311,8 +380,120 @@ static void ensure_scroll(App* app) {
         app->scroll = app->sel;
     if (app->sel >= app->scroll + list_h)
         app->scroll = app->sel - list_h + 1;
+    int max_scroll = (int) app->cur.count - list_h;
+    if (max_scroll < 0)
+        max_scroll = 0;
+    if (app->scroll > max_scroll)
+        app->scroll = max_scroll;
     if (app->scroll < 0)
         app->scroll = 0;
+
+    int prev_total = app->prev_is_dir ? (int) app->prev_dir.count : app->prev_count;
+    int prev_h = app->preview_rect.h > 0 ? app->preview_rect.h : 1;
+    int max_prev_scroll = prev_total - prev_h;
+    if (max_prev_scroll < 0)
+        max_prev_scroll = 0;
+    if (app->prev_scroll > max_prev_scroll)
+        app->prev_scroll = max_prev_scroll;
+    if (app->prev_scroll < 0)
+        app->prev_scroll = 0;
+}
+
+static int compute_parent_scroll(const App* app, int parent_sel) {
+    int ph = app->parent_rect.h;
+    if (ph <= 0)
+        return 0;
+    int ps = (parent_sel >= ph) ? parent_sel - ph / 2 : 0;
+    int max_ps = (int) app->parent.count - ph;
+    if (max_ps < 0)
+        max_ps = 0;
+    if (ps > max_ps)
+        ps = max_ps;
+    if (ps < 0)
+        ps = 0;
+    return ps;
+}
+
+static int has_cur_scrollbar(const App* app) {
+    if (app->parent_preview_idx >= 0 && (size_t) app->parent_preview_idx < app->parent.count)
+        return 0;
+    return (int) app->cur.count > app->cur_rect.h && app->cur_rect.h >= 2 && app->cur_rect.w >= 12;
+}
+
+static void calc_scrollbar(int total, int view_h, int scroll, int* thumb_y, int* thumb_h) {
+    if (total <= view_h || view_h <= 0) {
+        *thumb_y = 0;
+        *thumb_h = view_h;
+        return;
+    }
+    int th = (view_h * view_h) / total;
+    if (th < 1)
+        th = 1;
+    if (th > view_h)
+        th = view_h;
+    int max_scroll = total - view_h;
+    int track = view_h - th;
+    int ty = (max_scroll > 0 && track > 0) ? (int) (((long long) scroll * track) / max_scroll) : 0;
+    if (ty < 0)
+        ty = 0;
+    if (ty > track)
+        ty = track;
+    *thumb_y = ty;
+    *thumb_h = th;
+}
+
+static void scroll_to_scrollbar_y(App* app, int my) {
+    int vh = app->cur_rect.h;
+    int total = (int) app->cur.count;
+    if (vh <= 1 || total <= vh)
+        return;
+    int rel_y = my - app->cur_rect.y;
+    if (rel_y < 0)
+        rel_y = 0;
+    if (rel_y >= vh)
+        rel_y = vh - 1;
+    int max_scroll = total - vh;
+    int rel_sel = app->sel - app->scroll;
+    if (rel_sel < 0)
+        rel_sel = 0;
+    if (rel_sel >= vh)
+        rel_sel = vh - 1;
+    int new_scroll = (int) (((long long) rel_y * max_scroll) / (vh - 1));
+    app->scroll = new_scroll;
+    app->sel = new_scroll + rel_sel;
+    if (app->sel >= total)
+        app->sel = total - 1;
+    if (app->sel < 0)
+        app->sel = 0;
+    app->parent_preview_idx = -1;
+    update_preview(app);
+}
+
+static int wheel_step(App* app, int dir, int mod, int page_h) {
+    if (page_h < 1)
+        page_h = 1;
+    if (mod & (FM_MOD_SHIFT | FM_MOD_CTRL))
+        return page_h > 1 ? page_h - 1 : 1;
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long diff = timespec_diff_ms(now, app->last_wheel_ts);
+    if (dir == app->last_wheel_dir && diff >= 0 && diff < 70) {
+        if (app->wheel_streak < 20)
+            app->wheel_streak++;
+    } else {
+        app->wheel_streak = 0;
+    }
+    app->last_wheel_ts = now;
+    app->last_wheel_dir = dir;
+
+    if (app->wheel_streak >= 10)
+        return page_h > 24 ? page_h : 24;
+    if (app->wheel_streak >= 6)
+        return 24;
+    if (app->wheel_streak >= 3)
+        return 9;
+    return 3;
 }
 
 static void run_shell_detached(const char* cmd_tpl, const char* path) {
@@ -632,7 +813,7 @@ static void draw_panel_headers(App* app, FmBuf* b) {
     }
 
     {
-        int cw = app->cur_rect.w;
+        int cw = has_cur_scrollbar(app) ? app->cur_rect.w - 1 : app->cur_rect.w;
         int show_sz = (cw >= 26);
         int show_mtime = (cw >= 46);
         int show_perm = (cw >= 62);
@@ -820,7 +1001,7 @@ static void draw_preview_row(App* app, FmBuf* b, int row, int line_idx) {
 static void draw_menu(App* app, FmBuf* b) {
     if (!app->menu_open)
         return;
-    int mw = 18;
+    int mw = MENU_WIDTH;
     int mh = MENU_COUNT + 2;
     int x = app->menu_x;
     int y = app->menu_y;
@@ -901,14 +1082,15 @@ static void draw_footer(App* app, FmBuf* b) {
     }
 
     const char* hints =
-        app->cols >= 104 ? "Enter:Open  e:Edit  /:Filter  .:Hidden  q:Quit   "
-                         : (app->cols >= 76 ? "e:Edit  /:Filter  q:Quit   " : "");
+        app->cols >= 112 ? "Enter:Open  e:Edit  r:Refresh  /:Filter  q:Quit   "
+                         : (app->cols >= 84 ? "e:Edit  r:Refresh  q:Quit   " : "");
+    const char* hid = app->show_hidden ? "Hidden:ON" : "Hidden:OFF";
     if (app->parent_preview_idx >= 0) {
-        snprintf(right, sizeof(right), "%sP:%d/%zu  [%s] ", hints, app->parent_preview_idx + 1,
-                 app->parent.count, app->cfg.theme_name);
+        snprintf(right, sizeof(right), "%s%s  P:%d/%zu  [%s] ", hints, hid,
+                 app->parent_preview_idx + 1, app->parent.count, app->cfg.theme_name);
     } else {
-        snprintf(right, sizeof(right), "%s%d/%zu  [%s] ", hints, app->cur.count ? app->sel + 1 : 0,
-                 app->cur.count, app->cfg.theme_name);
+        snprintf(right, sizeof(right), "%s%s  %d/%zu  [%s] ", hints, hid,
+                 app->cur.count ? app->sel + 1 : 0, app->cur.count, app->cfg.theme_name);
     }
     int rw = fm_utf8_width(right);
     if (rw > app->cols) {
@@ -1124,7 +1306,7 @@ static void render(App* app) {
         int ph = app->parent_rect.h;
         int parent_sel = previewing_parent ? app->parent_preview_idx
                                            : fm_dir_find_index(&app->parent, base_of(app->cwd));
-        int parent_scroll = (parent_sel >= ph && ph > 0) ? parent_sel - ph / 2 : 0;
+        int parent_scroll = compute_parent_scroll(app, parent_sel);
         for (int r = 0; r < ph; r++) {
             int y = app->parent_rect.y + r;
             int pi = r + parent_scroll;
@@ -1139,15 +1321,34 @@ static void render(App* app) {
         }
     }
 
+    int show_sb = has_cur_scrollbar(app);
+    int cur_draw_w = show_sb ? app->cur_rect.w - 1 : app->cur_rect.w;
+    int sb_ty = 0, sb_th = 0;
+    if (show_sb)
+        calc_scrollbar((int) app->cur.count, app->cur_rect.h, app->scroll, &sb_ty, &sb_th);
+
     for (int r = 0; r < app->cur_rect.h; r++) {
         int y = app->cur_rect.y + r;
         if (previewing_parent) {
-            draw_row(app, buf, y, app->cur_rect.x, app->cur_rect.w, NULL, 0, 0, 0);
+            draw_row(app, buf, y, app->cur_rect.x, cur_draw_w, NULL, 0, 0, 0);
         } else {
             int ci = r + app->scroll;
             const FmEntry* ce =
                 (ci >= 0 && (size_t) ci < app->cur.count) ? &app->cur.items[ci] : NULL;
-            draw_row(app, buf, y, app->cur_rect.x, app->cur_rect.w, ce, ci == app->sel, 1, 1);
+            draw_row(app, buf, y, app->cur_rect.x, cur_draw_w, ce, ci == app->sel, 1, 1);
+        }
+        if (show_sb) {
+            int in_thumb = (r >= sb_ty && r < sb_ty + sb_th);
+            fm_buf_move(buf, y, app->cur_rect.x + app->cur_rect.w - 1);
+            fm_buf_bg(buf, app->cfg.bg_canvas);
+            if (in_thumb) {
+                fm_buf_fg(buf,
+                          app->dragging_scrollbar ? app->cfg.accent : app->cfg.border_strong);
+                fm_buf_append(buf, "┃", strlen("┃"));
+            } else {
+                fm_buf_fg(buf, app->cfg.border_subtle);
+                fm_buf_append(buf, "·", strlen("·"));
+            }
         }
     }
 
@@ -1196,16 +1397,19 @@ static void run_menu_action(App* app, int idx) {
         activate_selected(app, 1);
         break;
     case 2:
-        app->show_hidden = !app->show_hidden;
-        reload_dirs(app, NULL);
+        refresh_current(app, "Refreshed");
         break;
-    case 3: {
+    case 3:
+        app->show_hidden = !app->show_hidden;
+        refresh_current(app, app->show_hidden ? "Hidden: ON" : "Hidden: OFF");
+        break;
+    case 4: {
         const char* home = getenv("HOME");
         if (home && home[0])
             chdir_to(app, home, NULL);
         break;
     }
-    case 4:
+    case 5:
         app->running = 0;
         break;
     default:
@@ -1214,13 +1418,25 @@ static void run_menu_action(App* app, int idx) {
 }
 
 static int handle_mouse(App* app, const FmEvent* ev) {
-    if (app->layout == LAYOUT_TOO_SMALL || ev->mouse == FM_MOUSE_RELEASE)
+    if (ev->mouse == FM_MOUSE_RELEASE) {
+        if (app->dragging_scrollbar) {
+            app->dragging_scrollbar = 0;
+            return 1;
+        }
+        return 0;
+    }
+
+    if (app->layout == LAYOUT_TOO_SMALL)
         return 0;
 
     if (ev->mouse == FM_MOUSE_MOVE) {
+        if (app->dragging_scrollbar) {
+            scroll_to_scrollbar_y(app, ev->my);
+            return 1;
+        }
         if (!app->menu_open)
             return 0;
-        int mw = 18;
+        int mw = MENU_WIDTH;
         int mh = MENU_COUNT + 2;
         if (ev->mx >= app->menu_x && ev->mx < app->menu_x + mw && ev->my > app->menu_y &&
             ev->my < app->menu_y + mh - 1) {
@@ -1234,7 +1450,7 @@ static int handle_mouse(App* app, const FmEvent* ev) {
     }
 
     if (app->menu_open) {
-        int mw = 18;
+        int mw = MENU_WIDTH;
         int mh = MENU_COUNT + 2;
         if (ev->mouse == FM_MOUSE_LEFT_PRESS && ev->mx >= app->menu_x &&
             ev->mx < app->menu_x + mw && ev->my > app->menu_y &&
@@ -1247,18 +1463,19 @@ static int handle_mouse(App* app, const FmEvent* ev) {
     }
 
     if (ev->mouse == FM_MOUSE_WHEEL_UP) {
-        if (rect_contains(app->preview_rect, ev->mx, ev->my)) {
-            app->prev_scroll -= 3;
-            if (app->prev_scroll < 0)
-                app->prev_scroll = 0;
-        } else if (rect_contains(app->parent_rect, ev->mx, ev->my) && app->parent_preview_idx >= 0) {
-            app->prev_scroll -= 3;
+        int in_prev = rect_contains(app->preview_rect, ev->mx, ev->my) ||
+                      (rect_contains(app->parent_rect, ev->mx, ev->my) &&
+                       app->parent_preview_idx >= 0);
+        int page_h = in_prev ? app->preview_rect.h : app->cur_rect.h;
+        int step = wheel_step(app, -1, ev->mod, page_h);
+        if (in_prev) {
+            app->prev_scroll -= step;
             if (app->prev_scroll < 0)
                 app->prev_scroll = 0;
         } else {
             if (app->parent_preview_idx >= 0)
                 app->parent_preview_idx = -1;
-            app->sel -= 3;
+            app->sel -= step;
             if (app->sel < 0)
                 app->sel = 0;
             update_preview(app);
@@ -1266,24 +1483,23 @@ static int handle_mouse(App* app, const FmEvent* ev) {
         return 1;
     }
     if (ev->mouse == FM_MOUSE_WHEEL_DOWN) {
-        if (rect_contains(app->preview_rect, ev->mx, ev->my)) {
-            int max_s = (app->prev_is_dir ? (int) app->prev_dir.count : app->prev_count) - 1;
+        int in_prev = rect_contains(app->preview_rect, ev->mx, ev->my) ||
+                      (rect_contains(app->parent_rect, ev->mx, ev->my) &&
+                       app->parent_preview_idx >= 0);
+        int page_h = in_prev ? app->preview_rect.h : app->cur_rect.h;
+        int step = wheel_step(app, 1, ev->mod, page_h);
+        if (in_prev) {
+            int prev_h = app->preview_rect.h > 0 ? app->preview_rect.h : 1;
+            int max_s = (app->prev_is_dir ? (int) app->prev_dir.count : app->prev_count) - prev_h;
             if (max_s < 0)
                 max_s = 0;
-            app->prev_scroll += 3;
-            if (app->prev_scroll > max_s)
-                app->prev_scroll = max_s;
-        } else if (rect_contains(app->parent_rect, ev->mx, ev->my) && app->parent_preview_idx >= 0) {
-            int max_s = (app->prev_is_dir ? (int) app->prev_dir.count : app->prev_count) - 1;
-            if (max_s < 0)
-                max_s = 0;
-            app->prev_scroll += 3;
+            app->prev_scroll += step;
             if (app->prev_scroll > max_s)
                 app->prev_scroll = max_s;
         } else if (app->cur.count > 0) {
             if (app->parent_preview_idx >= 0)
                 app->parent_preview_idx = -1;
-            app->sel += 3;
+            app->sel += step;
             if ((size_t) app->sel >= app->cur.count)
                 app->sel = (int) app->cur.count - 1;
             update_preview(app);
@@ -1292,12 +1508,12 @@ static int handle_mouse(App* app, const FmEvent* ev) {
     }
 
     if (ev->mouse == FM_MOUSE_RIGHT_PRESS) {
+        app->dragging_scrollbar = 0;
         if (rect_contains(app->parent_rect, ev->mx, ev->my)) {
-            int ph = app->parent_rect.h;
             int parent_sel = (app->parent_preview_idx >= 0)
                                  ? app->parent_preview_idx
                                  : fm_dir_find_index(&app->parent, base_of(app->cwd));
-            int parent_scroll = (parent_sel >= ph && ph > 0) ? parent_sel - ph / 2 : 0;
+            int parent_scroll = compute_parent_scroll(app, parent_sel);
             int idx = parent_scroll + (ev->my - app->parent_rect.y);
             if (idx >= 0 && (size_t) idx < app->parent.count && !app->parent.items[idx].is_dir) {
                 app->parent_preview_idx = idx;
@@ -1332,11 +1548,10 @@ static int handle_mouse(App* app, const FmEvent* ev) {
     }
 
     if (rect_contains(app->parent_rect, ev->mx, ev->my)) {
-        int ph = app->parent_rect.h;
         int parent_sel = (app->parent_preview_idx >= 0)
                              ? app->parent_preview_idx
                              : fm_dir_find_index(&app->parent, base_of(app->cwd));
-        int parent_scroll = (parent_sel >= ph && ph > 0) ? parent_sel - ph / 2 : 0;
+        int parent_scroll = compute_parent_scroll(app, parent_sel);
         int idx = parent_scroll + (ev->my - app->parent_rect.y);
         if (idx >= 0 && (size_t) idx < app->parent.count) {
             if (app->parent.items[idx].is_dir) {
@@ -1365,6 +1580,11 @@ static int handle_mouse(App* app, const FmEvent* ev) {
     }
 
     if (rect_contains(app->cur_rect, ev->mx, ev->my)) {
+        if (has_cur_scrollbar(app) && ev->mx == app->cur_rect.x + app->cur_rect.w - 1) {
+            app->dragging_scrollbar = 1;
+            scroll_to_scrollbar_y(app, ev->my);
+            return 1;
+        }
         if (app->parent_preview_idx >= 0) {
             app->parent_preview_idx = -1;
             update_preview(app);
@@ -1442,7 +1662,7 @@ static void handle_key(App* app, int key) {
         }
         if (key == 'j' || key == FM_KEY_DOWN || key == 'k' || key == FM_KEY_UP || key == 'g' ||
             key == 'G' || key == FM_KEY_HOME || key == FM_KEY_END || key == FM_KEY_PGUP ||
-            key == FM_KEY_PGDN) {
+            key == FM_KEY_PGDN || key == 4 || key == 21) {
             app->parent_preview_idx = -1;
             update_preview(app);
         }
@@ -1496,6 +1716,28 @@ static void handle_key(App* app, int key) {
             update_preview(app);
         }
         break;
+    case 4: /* Ctrl+d: half-page down */
+        if (app->cur.count > 0) {
+            int half = page > 1 ? page / 2 : 1;
+            app->sel += half;
+            if ((size_t) app->sel >= app->cur.count)
+                app->sel = (int) app->cur.count - 1;
+            update_preview(app);
+        }
+        break;
+    case 21: /* Ctrl+u: half-page up */
+    {
+        int half = page > 1 ? page / 2 : 1;
+        app->sel -= half;
+        if (app->sel < 0)
+            app->sel = 0;
+        update_preview(app);
+        break;
+    }
+    case 'r':
+    case FM_KEY_F5:
+        refresh_current(app, "Refreshed");
+        break;
     case 'h':
     case FM_KEY_LEFT:
         if (strcmp(app->cwd, "/") != 0) {
@@ -1515,7 +1757,7 @@ static void handle_key(App* app, int key) {
         break;
     case '.':
         app->show_hidden = !app->show_hidden;
-        reload_dirs(app, NULL);
+        refresh_current(app, app->show_hidden ? "Hidden: ON" : "Hidden: OFF");
         break;
     case '~': {
         const char* home = getenv("HOME");
@@ -1613,6 +1855,7 @@ int main(int argc, char** argv) {
         FmEvent ev;
         if (fm_read_event(&ev, 250)) {
             if (ev.type == FM_EV_RESIZE) {
+                app.dragging_scrollbar = 0;
                 dirty = 1;
             } else if (ev.type == FM_EV_KEY) {
                 handle_key(&app, ev.key);

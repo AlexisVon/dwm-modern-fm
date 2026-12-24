@@ -23,8 +23,15 @@ typedef enum {
     FM_KEY_PGDN,
     FM_KEY_ESC,
     FM_KEY_ENTER,
-    FM_KEY_BACKSPACE
+    FM_KEY_BACKSPACE,
+    FM_KEY_F5
 } FmSpecialKey;
+
+typedef enum {
+    FM_MOD_SHIFT = 1,
+    FM_MOD_ALT = 2,
+    FM_MOD_CTRL = 4
+} FmModMask;
 
 typedef enum {
     FM_MOUSE_LEFT_PRESS = 1,
@@ -38,6 +45,7 @@ typedef enum {
 typedef struct {
     FmEventType type;
     int key;
+    int mod;
     FmMouseAction mouse;
     int mx;
     int my;
